@@ -53,13 +53,36 @@ pub(crate) fn request_raise(app: &PhotocraftApp, ctx: &egui::Context, restore_mi
     }
 }
 
-/// A Standard-mode return keeps its view while the OS reopens the two floating windows.
+/// Keeps its view active while the OS opens a run of floating windows: the two that a Standard-mode return reopens,
+/// or those of Float All in Windows ([`keep_active_while_opening`]).
 #[derive(Clone, Copy)]
 struct ScreenModeReturn {
     view: ViewKey,
     eligible: bool,
+    /// The open documents and floating windows it was made for; another layout ends it.
+    layout: (usize, usize),
     opening_frame: Option<u64>,
     requested_frame: Option<u64>,
+}
+
+fn return_key() -> egui::Id {
+    egui::Id::unique("screen mode floating document return")
+}
+
+/// The open documents and the floating windows there are now.
+fn window_layout(app: &PhotocraftApp) -> (usize, usize) {
+    (app.session.documents().len(), app.ui.document_windows.floating.len())
+}
+
+/// Keeps the active view active and brings its window in front while the windows Float All in Windows floats open.
+/// The OS may show a window, and hand it the keyboard, only after the window's first pass, when the app has seen it
+/// without the keyboard already: that focus gain looks like the user's (#28371).
+pub(crate) fn keep_active_while_opening(app: &PhotocraftApp) {
+    if let Some(view) = active_key(app) {
+        let pending = ScreenModeReturn { view, eligible: true, layout: window_layout(app), opening_frame: None, requested_frame: None };
+        app.ctx().data_mut(|data| data.insert_temp(return_key(), pending));
+        app.ctx().request_repaint_of(egui::ViewportId::ROOT);
+    }
 }
 
 /// Each phase waits for one native host update, not a timer or an unbounded focus retry loop.
@@ -619,17 +642,15 @@ pub(crate) fn join_active_window(app: &mut PhotocraftApp, previous: DocId, new: 
 
 /// Records the last active document while its windows are hidden, and reads the pending Standard-mode return.
 fn screen_mode_return(app: &PhotocraftApp, ctx: &egui::Context, hidden: bool) -> Option<ScreenModeReturn> {
-    let return_key = egui::Id::unique("screen mode floating document return");
+    let return_key = return_key();
     if hidden {
         // The measurement covers two ordinary floating windows. Keep other layouts and minimized windows on
         // their existing focus path, and refresh the target when Ctrl+Tab changes it while full screen.
         let minimized = ctx.input(|i| i.raw.viewports.iter().any(|(id, info)| *id != egui::ViewportId::ROOT && info.minimized == Some(true)));
         // Once an unmeasured layout was observed, keep that choice while its OS windows are hidden.
-        let eligible = app.session.documents().len() == 2
-            && app.ui.document_windows.floating.len() == 2
-            && !minimized
-            && ctx.data(|data| data.get_temp::<ScreenModeReturn>(return_key).is_none_or(|pending| pending.eligible));
-        let returning = active_key(app).map(|view| ScreenModeReturn { view, eligible, opening_frame: None, requested_frame: None });
+        let eligible =
+            window_layout(app) == (2, 2) && !minimized && ctx.data(|data| data.get_temp::<ScreenModeReturn>(return_key).is_none_or(|pending| pending.eligible));
+        let returning = active_key(app).map(|view| ScreenModeReturn { view, eligible, layout: window_layout(app), opening_frame: None, requested_frame: None });
         ctx.data_mut(|data| match returning {
             Some(returning) => {
                 data.insert_temp(return_key, returning);
@@ -645,7 +666,7 @@ fn screen_mode_return(app: &PhotocraftApp, ctx: &egui::Context, hidden: bool) ->
             let returning = data
                 .get_temp::<ScreenModeReturn>(return_key)
                 // A layout changed during reopening returns to its existing native focus path.
-                .filter(|pending| pending.eligible && app.session.documents().len() == 2 && app.ui.document_windows.floating.len() == 2)
+                .filter(|pending| pending.eligible && window_layout(app) == pending.layout)
                 .and_then(|mut pending| {
                     // Ctrl+Tab, menu and control activations own the next focus request just as a pointer choice does.
                     pending.retarget(active_key(app)?);
@@ -690,7 +711,7 @@ pub fn extra_windows(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         group.shown = Some(request.view);
         Some((group.id, request.restore_minimized))
     });
-    let return_key = egui::Id::unique("screen mode floating document return");
+    let return_key = return_key();
     let mut return_facts = ReturnWindowFacts { windows_ready: true, ..Default::default() };
     let windows: Vec<(u64, Rect)> = app.ui.document_windows.floating.iter().map(|(g, rect)| (g.id, *rect)).collect();
     let mut closed = Vec::new();
@@ -792,6 +813,8 @@ pub fn extra_windows(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 dock |= dropped_on_main(ui, id, bar.rect, dock_target);
                 bar_rect = Some(bar.rect);
             }
+            // A press in this window ends a Properties › Transform field's hold on Enter (#18645).
+            crate::panels::layer_props_ui::sync_transform_panel_focus(app, ui.ctx());
             // A window holding more than one document shows a tab row under its title bar (#19797).
             if let Some((tabs, selected)) = &tab_row {
                 let large = crate::prefs_ui::large_tabs(app);
@@ -835,18 +858,30 @@ pub fn extra_windows(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             }
             // A second run of the body in one pass continues from the first run's view; the wrap rule
             // compares with the view the window started the pass with, so both runs file the same ask.
-            let (mut after, canvas, sampled) = document_window_canvas(app, ui, host, key, view.clone(), focused);
+            let ctx = ui.ctx().clone();
+            let (mut after, canvas, sampled) =
+                crate::shortcuts::around_document_window(app, &ctx, key, |app| document_window_canvas(app, ui, host, key, view.clone(), focused));
             sampling_press |= sampled;
             if sampled {
                 sampling_viewport = ui.ctx().viewport_id();
             }
+            // An idle Esc straightens the rotated view after the canvas drew, in the app's own copy of it: neither
+            // the view the canvas returned nor a fit computed from it may bring the old angle back when it is stored.
+            let straightened = start.rotation != 0.0 && view_of(app, key).is_some_and(|view| view.rotation == 0.0);
             // The view the window's canvas showed this pass, kept by the tool host that ran in it.
+            let drawn = ToolHost::shown_space(ui.ctx(), host.canvas_id()).map(|space| {
+                let mut view = space.view;
+                if straightened {
+                    view.rotation = 0.0;
+                }
+                view
+            });
             // Fit Screen and Fill Screen in a floating window size the window to the result, with the preference on
             // or off: Fit Screen to the image fitted to the free area, Fill Screen to the free area (#18195).
             let sized = fit_or_fill.and_then(|command| {
                 let window = FitFillWindow::new(ui.ctx(), fit_fill_area)?;
                 let free = window.free_canvas(canvas);
-                let drawn = ToolHost::shown_space(ui.ctx(), host.canvas_id()).map(|space| space.view)?;
+                let drawn = drawn?;
                 let fitted = fit_fill_view(
                     command,
                     &drawn,
@@ -875,7 +910,7 @@ pub fn extra_windows(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                     d.insert_temp(zoom_key, (key, after.zoom));
                     d.remove::<ViewKey>(refit_key);
                 });
-            } else if let Some(drawn) = ToolHost::shown_space(ui.ctx(), host.canvas_id()).map(|space| space.view) {
+            } else if let Some(drawn) = drawn {
                 // An animated zoom draws the eases between the old zoom and the asked one: the window fits the
                 // camera the canvas comes to rest at, not the first eased frame.
                 let settled = settled(drawn.zoom, ui.ctx().pixels_per_point(), after.zoom);
@@ -903,6 +938,9 @@ pub fn extra_windows(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 if settled && inverted.is_some_and(|inverted| inverted.ends(frame, after.zoom)) {
                     ui.ctx().data_mut(|d| d.remove::<InvertedZoom>(invert_key));
                 }
+            }
+            if straightened {
+                after.rotation = 0.0;
             }
             view = after;
         });
@@ -1524,18 +1562,15 @@ fn deferred_activation_key() -> egui::Id {
     egui::Id::unique("floating document window activation deferred")
 }
 
-/// A left press, or a right press the paint tool takes (right-click erase, Alt+right resize), in this canvas.
-fn tool_press_in_canvas(app: &PhotocraftApp, ui: &egui::Ui, rect: Rect, mods: craft::keymap::Mods) -> bool {
+/// A left or right press in this canvas: the tool's, or the one that opens its menu or picker, which work on the front
+/// view (#16897). A press on the main window's canvas counts either button too.
+fn tool_press_in_canvas(ui: &egui::Ui, rect: Rect) -> bool {
     use craft::behavior::PointerButton;
     let ctx = ui.ctx();
     let layer = ui.layer_id();
     let rect = ctx.layer_transform_to_global(layer).map_or(rect, |transform| transform * rect);
     craft::ui::runtime::pointer::press_state(ctx).press.is_some_and(|press| {
-        let tool_press = match press.button {
-            PointerButton::Primary => true,
-            PointerButton::Secondary => super::paint_mouse::secondary_takes(app, app.ui.tool, mods) != super::paint_mouse::SecondaryUse::None,
-            _ => false,
-        };
+        let tool_press = matches!(press.button, PointerButton::Primary | PointerButton::Secondary);
         tool_press && rect.contains(press.origin) && ctx.layer_id_at(press.origin).is_none_or(|top| top == layer)
     })
 }
@@ -1589,7 +1624,7 @@ pub(super) fn document_window_canvas(
             && !app.dialog_open()
             && ((!scoped && !focus_only) || keyed)
             && ui.input(|i| i.viewport().focused) != Some(false)
-            && (deferred.is_some_and(|pending| pending.window == window) || tool_press_in_canvas(app, ui, rect, mods))
+            && (deferred.is_some_and(|pending| pending.window == window) || tool_press_in_canvas(ui, rect))
         {
             // A focus gain and the first press can arrive in the same pass. The window reports the focus gain
             // after drawing its body, so switch the session here before a tool reads the previous document or view.
